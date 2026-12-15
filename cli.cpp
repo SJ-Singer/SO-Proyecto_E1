@@ -1,6 +1,7 @@
 #include "cli.h"
 #include "globals.h"
 #include "cpuscheduler.h"
+#include "mmu.h"
 #include <iostream>
 #include <string>
 #include <sstream>
@@ -53,7 +54,8 @@ void* cliThreadRoutine(void* arg) {
                 continue;
             }
             std::cout << "\n--- MANUAL DE USUARIO (CLI) ---\n";
-            std::cout << "create <nombre> <burst> [prio]   : Crea un nuevo proceso.\n";
+            // Nota: El create ahora debe recibir <tam_kb> para la Fase II
+            std::cout << "create <nombre> <burst> <tam_kb> [prio]   : Crea un nuevo proceso.\n";
             std::cout << "load <archivo>                   : Lee un archivo de traza e inserta sus procesos \n";
             std::cout << "ps                               : Despliega la tabla de procesos.\n";
             std::cout << "pcb <PID>                        : Muestra detalle extendido del PCB.\n";
@@ -63,53 +65,62 @@ void* cliThreadRoutine(void* arg) {
             std::cout << "pause                            : Pausa el reloj de la CPU.\n";
             std::cout << "gantt                            : Imprime diagrama de Gantt actual.\n";
             std::cout << "stats                            : Muesta méticas globales del sistema.\n";
+            // Nota: Estos son para la Fase II
+            std::cout << "set_repl <FIFO|LRU>              : Establece la política de reemplazo de páginas.\n";
+            std::cout << "mem                              : Muestra el mapa físico de la RAM (8 marcos).\n";
+            std::cout << "pagetable <PID>                  : Muestra la tabla de páginas y referencias del PID.\n";
+            std::cout << "pagefaults                       : Muestra historial de fallos de página y resumen.\n";
+            //--------------------------------------------------------------------------------------------
             std::cout << "help                             : Muestra este manual.\n";
             std::cout << "exit                             : Libera memoria y cierra el simulador.\n";
             std::cout << "-------------------------------\n";
         } 
         else if (command == "create") {
-            // Validación 1: Cantidad de parámetros
-            if (args.size() < 3 || args.size() > 4) {
+            // Validación 1: Cantidad de parámetros (Fase II incluye tam_kb obligatorio)
+            if (args.size() < 4 || args.size() > 5) {
                 std::cout << "[ERROR DE SINTAXIS]: Parámetros insuficientes o excesivos.\n";
-                std::cout << "Uso correcto: create <nombre> <burst_time> [prioridad]\n";
+                std::cout << "Uso correcto: create <nombre> <burst_time> <tam_kb> [prioridad]\n";
                 continue;
             }
 
             std::string name = args[1];
             int burst = 0;
+            int tam_kb = 0;
             int priority = 3; // Prioridad por defecto según requerimientos
 
             // Validación 2: Tipos de datos numéricos y rangos
             try {
                 burst = std::stoi(args[2]);
-                if (burst <= 0) {
-                    throw std::invalid_argument("Burst time debe ser mayor a 0");
+                tam_kb = std::stoi(args[3]);
+                if (burst <= 0 || tam_kb <= 0) {
+                    throw std::invalid_argument("Burst time y tam_kb deben ser mayores a 0");
                 }
                 
-                if (args.size() == 4) {
-                    priority = std::stoi(args[3]);
+                if (args.size() == 5) {
+                    priority = std::stoi(args[4]);
                     if (priority < 1 || priority > 5) {
                         throw std::invalid_argument("La prioridad debe estar entre 1 y 5");
                     }
                 }
             } catch (...) {
-                std::cout << "[ERROR DE TIPO]: 'burst' debe ser entero positivo y 'prioridad' un entero entre 1 y 5.\n";
+                std::cout << "[ERROR DE TIPO]: 'burst' y 'tam_kb' deben ser enteros positivos, y 'prioridad' un entero entre 1 y 5.\n";
                 continue;
             }
 
-            // SECCIÓN CRÍTICA: Escritura en la memoria compartida
+            // SECCIÓN CRÍTICA: Escritura en la memoria compartida (PCB + MMU)
             pthread_mutex_lock(&system_mutex);
             
-            // Instanciamos el nuevo proceso utilizando el contador global
             PCB* new_process = new PCB(next_pid, name, burst, priority, clock_ticks);
             process_table.push_back(new_process);
+            mmu.registerProcess(new_process->pid, name, tam_kb, burst);
             next_pid++;
             
-            std::cout << "Proceso '" << name << "' creado con éxito (PID: " << new_process->pid << ").\n";
+            std::cout << "Proceso '" << name << "' creado con éxito (PID: " << new_process->pid
+                      << ", Tamaño: " << tam_kb << " KB).\n";
 
             pthread_mutex_unlock(&system_mutex);
         }
-        else if (command == "load") { //Lógica del comando load
+        else if (command == "load") { // Lógica del comando load (5 columnas - Fase II)
             if (args.size() != 2) {
                 std::cout << "[ERROR DE SINTAXIS]: Uso correcto: load <archivo>\n";
                 continue;
@@ -149,9 +160,10 @@ void* cliThreadRoutine(void* arg) {
                     file_args.push_back(file_token);
                 }
 
-                // 2. Validación de 4 argumentos exactos
-                if (file_args.size() != 4) {
-                    std::cout << "[ADVERTENCIA]: Línea " << line_number << " ignorada (formato incorrecto). Se esperaba: <nombre>, <burst>, <prioridad>, <arrival_time>\n";
+                // 2. Validación de 5 argumentos exactos (NOMBRE, BURST, PRIO, ARRIVAL, TAM_KB)
+                if (file_args.size() != 5) {
+                    std::cout << "[ADVERTENCIA]: Línea " << line_number
+                              << " ignorada (formato incorrecto). Se esperaba: <nombre>, <burst>, <prioridad>, <arrival_time>, <tam_kb>\n";
                     continue;
                 }
 
@@ -159,14 +171,16 @@ void* cliThreadRoutine(void* arg) {
                 int burst = 0;
                 int priority = 3; 
                 int arrival = 0;
+                int tam_kb = 0;
 
                 try {
                     burst = std::stoi(file_args[1]);
                     priority = std::stoi(file_args[2]);
                     arrival = std::stoi(file_args[3]);
+                    tam_kb = std::stoi(file_args[4]);
 
                     if (burst <= 0) {
-                        throw std::invalid_argument("Burst negativo");
+                        throw std::invalid_argument("Burst negativo o cero");
                     }
                     if (priority < 1 || priority > 5) {
                         throw std::invalid_argument("Prioridad fuera de rango");
@@ -174,17 +188,20 @@ void* cliThreadRoutine(void* arg) {
                     if (arrival < 0) {
                         throw std::invalid_argument("Tiempo de llegada negativo");
                     }
+                    if (tam_kb <= 0) {
+                        throw std::invalid_argument("Tamaño en KB negativo o cero");
+                    }
                 } catch (...) {
                     std::cout << "[ADVERTENCIA]: Línea " << line_number << " ignorada (tipos numéricos inválidos).\n";
                     continue;
                 }
 
-                // SECCIÓN CRÍTICA: Instanciar y guardar de forma segura
+                // SECCIÓN CRÍTICA: Instanciar PCB y registrar en MMU de forma atómica
                 pthread_mutex_lock(&system_mutex);
                 
-                // 3. Inyectar el arrival time del archivo en lugar del reloj global actual
                 PCB* new_process = new PCB(next_pid, name, burst, priority, arrival);
                 process_table.push_back(new_process);
+                mmu.registerProcess(new_process->pid, name, tam_kb, burst);
                 next_pid++;
                 
                 pthread_mutex_unlock(&system_mutex);
@@ -342,7 +359,65 @@ void* cliThreadRoutine(void* arg) {
             }
             printSystemStats();
         }
-        // HELP ESTA ARRIBA DEL TODO PARA MEJOR LECTURA
+        // --- COMANDOS DE MEMORIA (FASE II) ---
+        else if (command == "set_repl") {
+            if (args.size() != 2) {
+                std::cout << "[ERROR DE SINTAXIS]: Uso correcto: set_repl <FIFO|LRU>\n";
+                continue;
+            }
+
+            std::string policy = args[1];
+            pthread_mutex_lock(&system_mutex);
+            if (policy == "FIFO") {
+                mmu.current_policy = ReplPolicy::FIFO;
+                std::cout << "Política de reemplazo cambiada a FIFO.\n";
+            } else if (policy == "LRU") {
+                mmu.current_policy = ReplPolicy::LRU;
+                std::cout << "Política de reemplazo cambiada a LRU.\n";
+            } else {
+                std::cout << "[ERROR DE PARAMETRO]: Política no reconocida. Algoritmos válidos: FIFO, LRU.\n";
+            }
+            pthread_mutex_unlock(&system_mutex);
+        }
+        else if (command == "mem") {
+            if (args.size() > 1) {
+                std::cout << "[ERROR DE SINTAXIS]: El comando 'mem' no recibe parámetros.\n";
+                continue;
+            }
+            pthread_mutex_lock(&system_mutex);
+            mmu.printMemoryMap();
+            pthread_mutex_unlock(&system_mutex);
+        }
+        else if (command == "pagetable") {
+            if (args.size() != 2) {
+                std::cout << "[ERROR DE SINTAXIS]: Parámetros insuficientes o excesivos.\n";
+                std::cout << "Uso correcto: pagetable <PID>\n";
+                continue;
+            }
+
+            int target_pid = -1;
+            try {
+                target_pid = std::stoi(args[1]);
+                if (target_pid <= 0) {
+                    throw std::invalid_argument("El PID debe ser positivo");
+                }
+            } catch (...) {
+                std::cout << "[ERROR DE TIPO]: El PID debe ser un número entero positivo.\n";
+                continue;
+            }
+
+            pthread_mutex_lock(&system_mutex);
+            mmu.printPageTable(target_pid);
+            pthread_mutex_unlock(&system_mutex);
+        }
+        else if (command == "pagefaults") {
+            if (args.size() > 1) {
+                std::cout << "[ERROR DE SINTAXIS]: El comando 'pagefaults' no recibe parámetros.\n";
+                continue;
+            }
+            // Pendiente de enlazar con el método de historial de fallos (FIFO/LRU)
+            std::cout << "[INFO]: El historial de 'pagefaults' se activará al integrar los algoritmos de reemplazo.\n";
+        }
         else if (command == "exit") {
             if (args.size() > 1) {
                 std::cout << "[ERROR DE SINTAXIS]: El comando 'exit' no recibe parámetros.\n";
@@ -350,10 +425,11 @@ void* cliThreadRoutine(void* arg) {
             }
             std::cout << "Cerrando la simulación y liberando memoria compartida...\n";
 
-            // 1. Detener de forma limpia los hilos cambiando las banderas globales (protegidas por mutex)
+            // 1. Detener de forma limpia los hilos y limpiar estructuras de la MMU
             pthread_mutex_lock(&system_mutex);
-            system_running = false;       // Hace que el hilo de la CPU y CLI salgan de sus 'while'
-            is_simulation_running = false; // Pausa cualquier cálculo pendiente
+            system_running = false;
+            is_simulation_running = false;
+            mmu.cleanup();
             pthread_mutex_unlock(&system_mutex);
 
             // 2. Liberar la memoria dinámica de los PCBs
