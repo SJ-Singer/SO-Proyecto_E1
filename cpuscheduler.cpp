@@ -1,5 +1,6 @@
 #include "CPUScheduler.h"
 #include "globals.h"
+#include "mmu.h"
 #include <iostream>
 #include <iomanip>
 #include <thread>
@@ -123,6 +124,10 @@ void* cpuThreadRoutine(void* arg) {
                     current_process->state = ProcessState::TERMINATED;
                     current_process->completion_time = clock_ticks + 1;
                     current_process->turnaround_time = current_process->completion_time - current_process->arrival_time;
+                    
+                    // Liberación inmediata de marcos físicos en la RAM (Fase II)
+                    mmu.freeProcessFrames(current_process->pid);
+
                     current_process = nullptr;
                     quantum_counter = 0;
                 }
