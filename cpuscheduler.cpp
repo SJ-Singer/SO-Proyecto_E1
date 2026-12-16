@@ -105,6 +105,16 @@ void* cpuThreadRoutine(void* arg) {
                     current_process->response_time = current_process->first_run_time - current_process->arrival_time;
                 }
 
+                // Resolver acceso a memoria antes de consumir el tick de ráfaga
+                auto pt_it = mmu.page_tables.find(current_process->pid);
+                if (pt_it != mmu.page_tables.end()) {
+                    int ref_index = current_process->initial_burst - current_process->remaining_burst;
+                    if (ref_index >= 0 && ref_index < static_cast<int>(pt_it->second.ref_string.size())) {
+                        int page_solicitada = pt_it->second.ref_string[ref_index];
+                        mmu.accessPage(current_process->pid, page_solicitada, clock_ticks);
+                    }
+                }
+
                 // Consumo de ráfaga
                 current_process->remaining_burst--;
                 quantum_counter++;

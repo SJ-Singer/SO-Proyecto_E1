@@ -3,11 +3,16 @@
 #include <iomanip>
 #include <cmath>
 #include <random>
+#include <climits>
 
-// Instancia global única de la MMU
 MMU mmu;
 
-MMU::MMU() : current_policy(ReplPolicy::FIFO) {
+MMU::MMU()
+    : current_policy(ReplPolicy::FIFO),
+      total_references(0),
+      total_hits(0),
+      total_faults(0),
+      total_replacements(0) {
     ram.reserve(NUM_FRAMES);
     for (int i = 0; i < NUM_FRAMES; ++i) {
         ram.emplace_back(i);
@@ -25,11 +30,8 @@ void MMU::registerProcess(int pid, const std::string& name, int size_kb, int bur
     pt.size_kb = size_kb;
     pt.total_pages = static_cast<int>(std::ceil(static_cast<double>(size_kb) / PAGE_SIZE_KB));
     pt.resident_count = 0;
-
-    // Inicializar todas las entradas con Bit de Presencia en 0
     pt.entries.resize(pt.total_pages);
 
-    // Generar secuencia aleatoria de referencias de longitud burst_time en [0, total_pages - 1]
     pt.ref_string.reserve(burst_time);
     static std::random_device rd;
     static std::mt19937 gen(rd());
@@ -42,8 +44,114 @@ void MMU::registerProcess(int pid, const std::string& name, int size_kb, int bur
     page_tables[pid] = std::move(pt);
 }
 
+void MMU::accessPage(int pid, int page_num, int current_tick) {
+    auto it = page_tables.find(pid);
+    if (it == page_tables.end()) return;
+
+    PageTable& pt = it->second;
+    if (page_num < 0 || page_num >= pt.total_pages) return;
+
+    total_references++;
+    PageTableEntry& entry = pt.entries[page_num];
+
+    MemoryEvent ev;
+    ev.tick = current_tick;
+    ev.pid = pid;
+    ev.process_name = pt.process_name;
+    ev.requested_page = page_num;
+    ev.is_hit = false;
+    ev.quota_full_fault = false;
+    ev.replaced = false;
+    ev.assigned_frame = -1;
+    ev.victim_page = -1;
+    ev.victim_frame = -1;
+    ev.policy_used = current_policy;
+
+    if (entry.present) {
+        // PAGE HIT
+        total_hits++;
+        ev.is_hit = true;
+        ev.assigned_frame = entry.frame_number;
+        if (current_policy == ReplPolicy::LRU) {
+            entry.last_used_tick = current_tick;
+        }
+        event_log.push_back(ev);
+        return;
+    }
+
+    // PAGE FAULT
+    total_faults++;
+
+    if (pt.resident_count < MAX_RESIDENT_FRAMES) {
+        int free_idx = -1;
+        for (int i = 0; i < NUM_FRAMES; ++i) {
+            if (ram[i].is_free) {
+                free_idx = i;
+                break;
+            }
+        }
+
+        if (free_idx != -1) {
+            ram[free_idx].is_free = false;
+            ram[free_idx].pid = pid;
+            ram[free_idx].page_number = page_num;
+
+            entry.frame_number = free_idx;
+            entry.present = true;
+            entry.load_tick = current_tick;
+            entry.last_used_tick = current_tick;
+            pt.resident_count++;
+
+            ev.assigned_frame = free_idx;
+        }
+    } else {
+        // Cuota llena (3 marcos): reemplazo local FIFO o LRU
+        ev.quota_full_fault = true;
+        int victim_page = -1;
+        int best_metric = INT_MAX;
+
+        for (int p = 0; p < pt.total_pages; ++p) {
+            const PageTableEntry& candidate = pt.entries[p];
+            if (!candidate.present) continue;
+
+            int metric = (current_policy == ReplPolicy::FIFO)
+                             ? candidate.load_tick
+                             : candidate.last_used_tick;
+
+            if (metric < best_metric) {
+                best_metric = metric;
+                victim_page = p;
+            }
+        }
+
+        if (victim_page != -1) {
+            PageTableEntry& victim_entry = pt.entries[victim_page];
+            int frame_idx = victim_entry.frame_number;
+
+            victim_entry.present = false;
+            victim_entry.frame_number = -1;
+
+            ram[frame_idx].is_free = false;
+            ram[frame_idx].pid = pid;
+            ram[frame_idx].page_number = page_num;
+
+            entry.frame_number = frame_idx;
+            entry.present = true;
+            entry.load_tick = current_tick;
+            entry.last_used_tick = current_tick;
+
+            ev.replaced = true;
+            ev.assigned_frame = frame_idx;
+            ev.victim_page = victim_page;
+            ev.victim_frame = frame_idx;
+            total_replacements++;
+        }
+    }
+
+    event_log.push_back(ev);
+}
+
 void MMU::freeProcessFrames(int pid) {
-    // 1. Liberar marcos en la RAM física
     for (Frame& frame : ram) {
         if (!frame.is_free && frame.pid == pid) {
             frame.is_free = true;
@@ -52,7 +160,6 @@ void MMU::freeProcessFrames(int pid) {
         }
     }
 
-    // 2. Actualizar la Tabla de Páginas del proceso (Bit de Presencia a 0)
     auto it = page_tables.find(pid);
     if (it != page_tables.end()) {
         PageTable& pt = it->second;
@@ -75,7 +182,6 @@ void MMU::printMemoryMap() const {
     std::cout << "Política de Reemplazo: " << policyToString()
               << " | Conjunto Residente: " << MAX_RESIDENT_FRAMES << " marcos\n";
 
-    // Impresión en dos columnas (Marcos 00-03 a la izquierda, 04-07 a la derecha)
     int half = NUM_FRAMES / 2;
     for (int i = 0; i < half; ++i) {
         const Frame& left = ram[i];
@@ -149,7 +255,41 @@ void MMU::printPageTable(int pid) const {
     std::cout << "\n";
 }
 
+void MMU::printPageFaults() const {
+    std::cout << "\nHISTORIAL DE FALLOS DE PÁGINA Y REEMPLAZOS:\n";
+    if (event_log.empty()) {
+        std::cout << "(Sin accesos a memoria registrados todavía)\n";
+    } else {
+        for (const MemoryEvent& ev : event_log) {
+            std::cout << "[Tick " << ev.tick << "] PID " << ev.pid << " (" << ev.process_name
+                      << ") -> Ref Pág " << ev.requested_page << ": ";
+            if (ev.is_hit) {
+                std::cout << "PAGE HIT -> En Marco " << ev.assigned_frame << "\n";
+            } else if (ev.replaced) {
+                std::string pol = (ev.policy_used == ReplPolicy::FIFO) ? "FIFO" : "LRU";
+                std::cout << "PAGE FAULT (Cuota llena) -> REEMPLAZO " << pol
+                          << ": Sale Pág " << ev.victim_page << " (Marco " << ev.victim_frame
+                          << "), Entra Pág " << ev.requested_page << "\n";
+            } else {
+                std::cout << "PAGE FAULT -> Asignado Marco " << ev.assigned_frame << "\n";
+            }
+        }
+    }
 
+    double hit_pct = (total_references > 0)
+                         ? (static_cast<double>(total_hits) / total_references) * 100.0
+                         : 0.0;
+    double fault_pct = (total_references > 0)
+                           ? (static_cast<double>(total_faults) / total_references) * 100.0
+                           : 0.0;
+
+    std::cout << "\nRESUMEN DE MEMORIA:\n";
+    std::cout << "Total Referencias: " << total_references << "\n";
+    std::cout << std::fixed << std::setprecision(1);
+    std::cout << "Page Hits        : " << total_hits << " (" << hit_pct << "%)\n";
+    std::cout << "Page Faults      : " << total_faults << " (" << fault_pct << "%)\n";
+    std::cout << "Total Reemplazos : " << total_replacements << "\n\n";
+}
 
 void MMU::cleanup() {
     for (Frame& f : ram) {
@@ -158,8 +298,9 @@ void MMU::cleanup() {
         f.page_number = -1;
     }
     page_tables.clear();
-}
-
-void MMU::printPageFaults() const {
-    std::cout << "[INFO]: Historial de Page Faults pendiente de integración por el módulo de reemplazo.\n";
+    event_log.clear();
+    total_references = 0;
+    total_hits = 0;
+    total_faults = 0;
+    total_replacements = 0;
 }
