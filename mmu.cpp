@@ -149,6 +149,8 @@ void MMU::printPageTable(int pid) const {
     std::cout << "\n";
 }
 
+
+
 void MMU::cleanup() {
     for (Frame& f : ram) {
         f.is_free = true;
@@ -156,4 +158,8 @@ void MMU::cleanup() {
         f.page_number = -1;
     }
     page_tables.clear();
+}
+
+void MMU::printPageFaults() const {
+    std::cout << "[INFO]: Historial de Page Faults pendiente de integración por el módulo de reemplazo.\n";
 }

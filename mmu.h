@@ -69,6 +69,7 @@ public:
     // Reportes formateados para la CLI
     void printMemoryMap() const;
     void printPageTable(int pid) const;
+    void printPageFaults() const;
 
     // Limpieza general al salir del simulador
     void cleanup();
