@@ -11,13 +11,11 @@ constexpr int PAGE_SIZE_KB = 8;
 constexpr int NUM_FRAMES = RAM_SIZE_KB / PAGE_SIZE_KB; // 8 marcos (0 al 7)
 constexpr int MAX_RESIDENT_FRAMES = 3;                 // Límite local por proceso
 
-// Políticas de reemplazo soportadas
 enum class ReplPolicy {
     FIFO,
     LRU
 };
 
-// Representa un Marco Físico en la RAM
 struct Frame {
     int frame_id;
     bool is_free;
@@ -27,7 +25,6 @@ struct Frame {
     Frame(int id) : frame_id(id), is_free(true), pid(-1), page_number(-1) {}
 };
 
-// Entrada individual en la Tabla de Páginas de un proceso
 struct PageTableEntry {
     int frame_number;    // -1 si no está cargada en RAM
     bool present;        // Bit de Presencia (P): true (1) / false (0)
@@ -38,7 +35,6 @@ struct PageTableEntry {
         : frame_number(-1), present(false), load_tick(-1), last_used_tick(-1) {}
 };
 
-// Tabla de Páginas desacoplada vinculada a un proceso por su PID
 struct PageTable {
     int pid;
     std::string process_name;
@@ -46,39 +42,51 @@ struct PageTable {
     int total_pages;
     int resident_count;
     std::vector<PageTableEntry> entries;
-    std::vector<int> ref_string; // Secuencia aleatoria de longitud burst_time
+    std::vector<int> ref_string;
 
     PageTable() : pid(-1), size_kb(0), total_pages(0), resident_count(0) {}
 };
 
-// Gestor principal de la Unidad de Gestión de Memoria (MMU)
+struct MemoryEvent {
+    int tick;
+    int pid;
+    std::string process_name;
+    int requested_page;
+    bool is_hit;
+    bool quota_full_fault;
+    bool replaced;
+    int assigned_frame;
+    int victim_page;
+    int victim_frame;
+    ReplPolicy policy_used;
+};
+
 class MMU {
 public:
     std::vector<Frame> ram;
     std::unordered_map<int, PageTable> page_tables;
     ReplPolicy current_policy;
 
+    std::vector<MemoryEvent> event_log;
+    int total_references;
+    int total_hits;
+    int total_faults;
+    int total_replacements;
+
     MMU();
 
-    // Registra un proceso nuevo, calcula sus páginas y genera su secuencia aleatoria
     void registerProcess(int pid, const std::string& name, int size_kb, int burst_time);
-
-    // Libera inmediatamente los marcos físicos al pasar el proceso a TERMINATED
+    void accessPage(int pid, int page_num, int current_tick);
     void freeProcessFrames(int pid);
 
-    // Reportes formateados para la CLI
     void printMemoryMap() const;
     void printPageTable(int pid) const;
     void printPageFaults() const;
 
-    // Limpieza general al salir del simulador
     void cleanup();
-
-    // Auxiliar para convertir la política a texto
     std::string policyToString() const;
 };
 
-// Instancia global de la MMU (definida en mmu.cpp)
 extern MMU mmu;
 
 #endif // MMU_H
